@@ -26,14 +26,14 @@ jobs:
         uses: microsoft/setup-msbuild@v2
 
       - name: Build ${{ matrix.configuration }}
-        run: msbuild traymond.sln /p:Configuration=${{ matrix.configuration }} /p:Platform=x86 /p:PlatformToolset=v143 /m /nologo
+        run: msbuild traymond.sln /p:Configuration=${{ matrix.configuration }} /p:Platform=x86 /p:PlatformToolset=v143 "/p:OutDir=${{ matrix.configuration }}/" /m /nologo
 
       - name: Upload artifact
         if: matrix.configuration == 'Release'
         uses: actions/upload-artifact@v4
         with:
           name: Traymond
-          path: Release\Traymond.exe
+          path: Release/Traymond.exe
 
   release:
     needs: build

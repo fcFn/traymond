@@ -23,6 +23,19 @@
 #define LANGUAGE_ID  0x96
 #define MAXIMUM_WINDOWS 100
 
+// Periodic check that removes the tray icon of hidden windows which became
+// visible again on their own (lock screen, Electron 'show', app relaunch).
+#define CLEANUP_TIMER_ID 1
+#define CLEANUP_TIMER_INTERVAL_MS 2000
+// Retries tray icon deletions that failed on the first attempt.
+#define DELETE_RETRY_TIMER_ID 2
+#define DELETE_RETRY_INTERVAL_MS 150
+#define MAX_DELETE_RETRIES 5
+
+#ifndef ICON_SMALL2
+#define ICON_SMALL2 2 // WM_GETICON wParam, not defined by older SDK headers
+#endif
+
 static const wchar_t TASK_NAME[] = L"Traymond";
 static const wchar_t SETTINGS_KEY[] = L"Software\\Traymond";
 
@@ -47,6 +60,12 @@ typedef struct TRCONTEXT {
 HANDLE saveFile;
 char   g_datFilePath[MAX_PATH];  // Absolute path to traymond.dat
 UINT   g_taskbarCreatedMsg;      // RegisterWindowMessage("TaskbarCreated")
+
+// Tray icons whose NIM_DELETE failed and must be retried; if Explorer is busy
+// the icon would otherwise linger in the tray forever.
+static NOTIFYICONDATA g_pendingDeletes[MAXIMUM_WINDOWS];
+static int g_pendingDeleteCount = 0;
+static int g_deleteRetryCount = 0;
 
 typedef struct UI_TEXT {
   const wchar_t* autostart;
@@ -231,12 +250,65 @@ void save(const TRCONTEXT *context) {
   }
 }
 
+static void retryTrayIconDeletions(HWND timerWindow) {
+  int remaining = 0;
+  for (int i = 0; i < g_pendingDeleteCount; i++)
+    if (!Shell_NotifyIcon(NIM_DELETE, &g_pendingDeletes[i]))
+      g_pendingDeletes[remaining++] = g_pendingDeletes[i];
+  g_pendingDeleteCount = remaining;
+  g_deleteRetryCount++;
+
+  // Give up after a few attempts; an explorer restart clears the leftovers.
+  if (!g_pendingDeleteCount || g_deleteRetryCount >= MAX_DELETE_RETRIES) {
+    g_pendingDeleteCount = 0;
+    g_deleteRetryCount = 0;
+    KillTimer(timerWindow, DELETE_RETRY_TIMER_ID);
+  }
+}
+
+// Deletes a tray icon; if Explorer rejects the request right now (e.g. the
+// taskbar is being recreated), retries on a timer so the icon does not linger.
+static void deleteTrayIcon(const NOTIFYICONDATA& icon) {
+  NOTIFYICONDATA nid = icon;
+  if (Shell_NotifyIcon(NIM_DELETE, &nid)) return;
+  if (g_pendingDeleteCount < MAXIMUM_WINDOWS)
+    g_pendingDeletes[g_pendingDeleteCount++] = icon;
+  SetTimer(icon.hWnd, DELETE_RETRY_TIMER_ID, DELETE_RETRY_INTERVAL_MS, NULL);
+}
+
+// Moves the remaining hidden-window records up so there are no holes.
+static void compactHiddenWindows(TRCONTEXT* context) {
+  int x = 0;
+  for (int i = 0; i < context->iconIndex; i++)
+    if (context->icons[i].window)
+      context->icons[x++] = context->icons[i];
+  context->iconIndex = x;
+}
+
+// Removes the tray icons of hidden windows that became visible again without
+// going through Traymond (lock screen, Electron 'show', relaunching the app).
+// Without this the icon stays in the tray while the window is already back.
+static void cleanupSelfShownWindows(TRCONTEXT* context) {
+  bool changed = false;
+  for (int i = 0; i < context->iconIndex; i++) {
+    if (context->icons[i].window && IsWindowVisible(context->icons[i].window)) {
+      deleteTrayIcon(context->icons[i].icon);
+      context->icons[i] = {};
+      changed = true;
+    }
+  }
+  if (changed) {
+    compactHiddenWindows(context);
+    save(context);
+  }
+}
+
 static void restoreHiddenWindow(TRCONTEXT* context, int index, bool foreground) {
   HIDDEN_WINDOW& hidden = context->icons[index];
   if (hidden.savedExStyle)
     SetWindowLongPtr(hidden.window, GWL_EXSTYLE, hidden.savedExStyle);
   ShowWindow(hidden.window, SW_RESTORE);
-  Shell_NotifyIcon(NIM_DELETE, &hidden.icon);
+  deleteTrayIcon(hidden.icon);
   if (foreground) {
     SetForegroundWindow(hidden.window);
     BringWindowToTop(hidden.window);
@@ -249,13 +321,7 @@ void showWindow(TRCONTEXT *context, UINT iconId) {
   for (int i = 0; i < context->iconIndex; i++) {
     if (context->icons[i].icon.uID == iconId) {
       restoreHiddenWindow(context, i, true);
-      std::vector<HIDDEN_WINDOW> temp(context->iconIndex);
-      for (int j = 0, x = 0; j < context->iconIndex; j++) {
-        if (context->icons[j].window) temp[x++] = context->icons[j];
-      }
-      memcpy_s(context->icons, sizeof(context->icons),
-        temp.data(), sizeof(HIDDEN_WINDOW) * context->iconIndex);
-      context->iconIndex--;
+      compactHiddenWindows(context);
       save(context);
       break;
     }
@@ -288,6 +354,10 @@ void minimizeToTray(TRCONTEXT *context, long restoreWindow) {
   if (!currWin || !IsWindowVisible(currWin)) return;
   if (GetWindowLongPtr(currWin, GWL_STYLE) & WS_CHILD) return;
 
+  // Already hidden: never create a second tray icon for the same window.
+  for (int i = 0; i < context->iconIndex; i++)
+    if (context->icons[i].window == currWin) return;
+
   char className[256];
   if (!GetClassName(currWin, className, 256)) return;
   for (int i = 0; i < (int)(sizeof(restrictWins) / sizeof(*restrictWins)); i++) {
@@ -302,20 +372,20 @@ void minimizeToTray(TRCONTEXT *context, long restoreWindow) {
 
   // UWP / Microsoft Store apps use ApplicationFrameWindow as the outer shell;
   // the real app icon lives on the inner Windows.UI.Core.CoreWindow child.
-  ULONG_PTR icon = 0;
+  HICON icon = NULL;
   if (strcmp(className, "ApplicationFrameWindow") == 0) {
     HWND coreWin = FindWindowEx(currWin, NULL, "Windows.UI.Core.CoreWindow", NULL);
     if (coreWin) {
-      icon = SendMessage(coreWin, WM_GETICON, 1, NULL); // ICON_BIG
-      if (!icon) icon = SendMessage(coreWin, WM_GETICON, 0, NULL); // ICON_SMALL
+      icon = (HICON)SendMessage(coreWin, WM_GETICON, ICON_BIG, 0);
+      if (!icon) icon = (HICON)SendMessage(coreWin, WM_GETICON, ICON_SMALL, 0);
     }
   }
-  if (!icon) icon = GetClassLongPtr(currWin, GCLP_HICONSM);
-  if (!icon) icon = SendMessage(currWin, WM_GETICON, 2, NULL); // ICON_SMALL2
-  if (!icon) icon = SendMessage(currWin, WM_GETICON, 0, NULL); // ICON_SMALL
-  if (!icon) icon = SendMessage(currWin, WM_GETICON, 1, NULL); // ICON_BIG
-  if (!icon) icon = GetClassLongPtr(currWin, GCLP_HICON);
-  if (!icon) icon = (ULONG_PTR)LoadIcon(NULL, IDI_APPLICATION);
+  if (!icon) icon = (HICON)GetClassLongPtr(currWin, GCLP_HICONSM);
+  if (!icon) icon = (HICON)SendMessage(currWin, WM_GETICON, ICON_SMALL2, 0);
+  if (!icon) icon = (HICON)SendMessage(currWin, WM_GETICON, ICON_SMALL, 0);
+  if (!icon) icon = (HICON)SendMessage(currWin, WM_GETICON, ICON_BIG, 0);
+  if (!icon) icon = (HICON)GetClassLongPtr(currWin, GCLP_HICON);
+  if (!icon) icon = LoadIcon(NULL, IDI_APPLICATION);
   if (!icon) return;
 
   // Monotonic ID avoids LOWORD(HWND) collisions that silently fail NIM_ADD.
@@ -325,7 +395,7 @@ void minimizeToTray(TRCONTEXT *context, long restoreWindow) {
   NOTIFYICONDATA nid = {};
   nid.cbSize = sizeof(NOTIFYICONDATA);
   nid.hWnd = context->mainWindow;
-  nid.hIcon = (HICON)icon;
+  nid.hIcon = icon;
   nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
   nid.uVersion = NOTIFYICON_VERSION_4;
   nid.uID = iconId;
@@ -464,17 +534,24 @@ void startup(TRCONTEXT *context) {
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
   TRCONTEXT* context = reinterpret_cast<TRCONTEXT*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
 
-  // Re-add the tray icon when the taskbar is recreated (explorer crash/restart).
+  // Re-add all tray icons when the taskbar is recreated (explorer crash/restart).
   if (uMsg == g_taskbarCreatedMsg && context) {
     Shell_NotifyIcon(NIM_ADD, &context->ownIcon);
     Shell_NotifyIcon(NIM_SETVERSION, &context->ownIcon);
+    for (int i = 0; i < context->iconIndex; i++) {
+      Shell_NotifyIcon(NIM_ADD, &context->icons[i].icon);
+      Shell_NotifyIcon(NIM_SETVERSION, &context->icons[i].icon);
+    }
     return 0;
   }
 
   POINT pt;
   switch (uMsg) {
   case WM_ICON:
-    if (LOWORD(lParam) == WM_LBUTTONDBLCLK)
+    // NIN_SELECT/NIN_KEYSELECT: activation via keyboard (Enter/Space).
+    if (LOWORD(lParam) == WM_LBUTTONDBLCLK ||
+        LOWORD(lParam) == NIN_SELECT ||
+        LOWORD(lParam) == NIN_KEYSELECT)
       showWindow(context, trayCallbackIconId(wParam, lParam));
     break;
   case WM_OURICON:
@@ -518,6 +595,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         break;
       }
     }
+    break;
+  case WM_TIMER:
+    if (wParam == CLEANUP_TIMER_ID)
+      cleanupSelfShownWindows(context);
+    else if (wParam == DELETE_RETRY_TIMER_ID)
+      retryTrayIconDeletions(hwnd);
     break;
   case WM_HOTKEY:
     minimizeToTray(context, NULL);
@@ -584,6 +667,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
   createTrayIcon(context.mainWindow, hInstance, &context);
   createTrayMenu(&context);
   startup(&context);
+  // Watch for hidden windows that become visible on their own, so their
+  // tray icon is removed instead of lingering in the tray.
+  SetTimer(context.mainWindow, CLEANUP_TIMER_ID, CLEANUP_TIMER_INTERVAL_MS, NULL);
 
   while ((bRet = GetMessage(&msg, 0, 0, 0)) != 0) {
     if (bRet != -1) DispatchMessage(&msg);
